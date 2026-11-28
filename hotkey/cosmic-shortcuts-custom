@@ -1,0 +1,3 @@
+{
+    (modifiers: [Alt], key: "a", description: Some("Screenshot OCR Translate")): Spawn("/home/baimo/.local/bin/ncaptura-hotkey.sh"),
+}

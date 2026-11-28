@@ -1,0 +1,5 @@
+translate:
+  backend: mozhi
+  mozhi_url: http://127.0.0.1:3000
+  # 固定目标语言为中文（自动模式下中文会被译成英文）
+  target: zh-CN

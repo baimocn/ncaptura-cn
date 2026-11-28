@@ -1,0 +1,279 @@
+diff --git a/src/capture/mod.rs b/src/capture/mod.rs
+index 56714c9..ef7f002 100644
+--- a/src/capture/mod.rs
++++ b/src/capture/mod.rs
+@@ -10,7 +10,7 @@ pub use recording::{
+     current_cli_recording_state, start_recording, start_recording_detached, stop_recording,
+     stop_recording_detached, toggle_recording_pause,
+ };
+-pub use screenshot::{take_screenshot, take_window_screenshot};
++pub use screenshot::{take_screenshot, take_screenshot_with_clipboard, take_window_screenshot};
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum CaptureTarget {
+diff --git a/src/cli.rs b/src/cli.rs
+index bf2fa9c..cc3ba63 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
+ 
+ use crate::capture::{
+     CaptureTarget, start_recording_detached, stop_recording_detached, take_screenshot,
++    take_screenshot_with_clipboard,
+ };
+ use crate::platform::clipboard::primary_selection_text;
+ use crate::ui::{
+@@ -101,7 +102,7 @@ fn run_cli_command(command: CliCommand) -> Result<(), i32> {
+             run_ocr_window(image);
+             Ok(())
+         }
+-        CliCommand::TranslateRegion => match take_screenshot(CaptureTarget::Region) {
++        CliCommand::TranslateRegion => match take_screenshot_with_clipboard(CaptureTarget::Region, true) {
+             Ok(path) => {
+                 run_translate_region_window(path);
+                 Ok(())
+diff --git a/src/ui/mod.rs b/src/ui/mod.rs
+index 3b4f3fe..a31c64d 100644
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -36,6 +36,7 @@ pub fn run_ocr_window(image: PathBuf) {
+             language_selector: false,
+             translate_button: true,
+             retry_button: false,
++            auto_start: true,
+         };
+         let task_image = image.clone();
+         build_result_window(
+@@ -105,6 +106,7 @@ fn translate_config(left: LeftPane) -> ResultWindowConfig {
+         language_selector: true,
+         translate_button: false,
+         retry_button: true,
++        auto_start: false,
+     }
+ }
+ 
+diff --git a/src/ui/result_window.rs b/src/ui/result_window.rs
+index 9c45d30..b456dd0 100644
+--- a/src/ui/result_window.rs
++++ b/src/ui/result_window.rs
+@@ -2,11 +2,10 @@ use std::cell::Cell;
+ use std::path::PathBuf;
+ use std::rc::Rc;
+ 
+-use super::overlay::{self, OverlayKind};
+ use adw::prelude::*;
+ use gtk::{Align, Orientation};
+ 
+-use crate::platform::clipboard::copy_text;
++use crate::platform::clipboard::{copy_image, copy_text};
+ use crate::text::remove_line_breaks;
+ 
+ pub enum LeftPane {
+@@ -26,6 +25,8 @@ pub struct ResultWindowConfig {
+     pub translate_button: bool,
+     /// 在页脚显示“重新翻译”按钮，允许用户主动重新发起请求。
+     pub retry_button: bool,
++    /// 打开窗口后是否自动开始任务。截图为主的翻译窗口设为 false，等用户点「翻译」按钮。
++    pub auto_start: bool,
+ }
+ 
+ const TARGET_LANGUAGES: &[(&str, &str)] = &[
+@@ -159,11 +160,12 @@ where
+         .title(config.title)
+         .default_width(layout.width)
+         .default_height(layout.height)
+-        .decorated(false)
++        // 普通装饰窗口：Wayland 下由合成器提供标题栏拖动与关闭按钮
++        .decorated(true)
+         .build();
+     window.add_css_class("ncaptura-tool-window");
+ 
+-    overlay::configure(&window, OverlayKind::Tool, config.namespace);
++    // 不再用 layer-shell 固定定位，结果窗作为可拖动的普通窗口
+     let toast_overlay = adw::ToastOverlay::new();
+     let toolbar_view = adw::ToolbarView::new();
+ 
+@@ -195,7 +197,7 @@ where
+         .position(layout.pane_position)
+         .build();
+ 
+-    let (left_pane, source_view) = build_left_pane(&config);
++    let (left_pane, source_view) = build_left_pane(&config, &toast_overlay);
+     paned.set_start_child(Some(&left_pane));
+     let (right_pane, stack, text_view, footer) =
+         build_right_pane(&config, &toast_overlay, app, on_translate);
+@@ -209,6 +211,8 @@ where
+         let labels: Vec<&str> = TARGET_LANGUAGES.iter().map(|(_, label)| *label).collect();
+         let dropdown = gtk::DropDown::from_strings(&labels);
+         dropdown.set_tooltip_text(Some("目标语言"));
++        // 仿微信：翻译目标语言默认固定为中文，而非"自动"（自动会把中文译成英文）
++        dropdown.set_selected(1); // TARGET_LANGUAGES[1] = zh-CN / 中文
+         dropdown
+     });
+ 
+@@ -258,20 +262,25 @@ where
+     }
+ 
+     if config.retry_button {
++        let (icon, label, tooltip) = if config.auto_start {
++            ("view-refresh-symbolic", "重新翻译",
++             if ui.source_view.is_some() { "按当前原文重新翻译 (Ctrl+Enter)" } else { "重新请求翻译" })
++        } else {
++            ("preferences-desktop-locale-symbolic", "翻译", "识别截图文字并翻译")
++        };
+         let retry_button = gtk::Button::builder()
+             .child(
+                 &adw::ButtonContent::builder()
+-                    .icon_name("view-refresh-symbolic")
+-                    .label("重新翻译")
++                    .icon_name(icon)
++                    .label(label)
+                     .build(),
+             )
+-            .tooltip_text(if ui.source_view.is_some() {
+-                "按当前原文重新翻译 (Ctrl+Enter)"
+-            } else {
+-                "重新请求翻译"
+-            })
++            .tooltip_text(tooltip)
+             .build();
+         retry_button.add_css_class("pill");
++        if !config.auto_start {
++            retry_button.add_css_class("suggested-action");
++        }
+         let ui_weak = Rc::downgrade(&ui);
+         retry_button.connect_clicked(move |_| {
+             if let Some(ui) = ui_weak.upgrade() {
+@@ -304,7 +313,12 @@ where
+         keep_alive.generation.set(keep_alive.generation.get() + 1);
+     });
+ 
+-    start_task(&ui);
++    if config.auto_start {
++        start_task(&ui);
++    } else {
++        // 截图为主：等待用户点「翻译」按钮
++        ui.stack.set_visible_child_name("idle");
++    }
+ 
+     let key_controller = gtk::EventControllerKey::new();
+     let window_for_key = window.clone();
+@@ -444,7 +458,10 @@ fn swap_texts(ui: &Rc<ResultUi>) {
+     animation.play();
+ }
+ 
+-fn build_left_pane(config: &ResultWindowConfig) -> (gtk::Box, Option<gtk::TextView>) {
++fn build_left_pane(
++    config: &ResultWindowConfig,
++    toast_overlay: &adw::ToastOverlay,
++) -> (gtk::Box, Option<gtk::TextView>) {
+     let mut editable_source = None;
+     let pane = gtk::Box::builder()
+         .orientation(Orientation::Vertical)
+@@ -471,8 +488,30 @@ fn build_left_pane(config: &ResultWindowConfig) -> (gtk::Box, Option<gtk::TextVi
+             picture.set_vexpand(true);
+             picture.set_margin_start(24);
+             picture.set_margin_end(24);
+-            picture.set_margin_bottom(24);
+             pane.append(&picture);
++
++            // 「复制图片」：把框选的原图放进剪贴板，可直接粘贴到聊天/文档。
++            let copy_image_button = gtk::Button::builder()
++                .child(
++                    &adw::ButtonContent::builder()
++                        .icon_name("image-x-generic-symbolic")
++                        .label("复制图片")
++                        .build(),
++                )
++                .halign(Align::Center)
++                .margin_bottom(20)
++                .build();
++            copy_image_button.add_css_class("pill");
++            let image_path = path.clone();
++            let overlay = toast_overlay.clone();
++            copy_image_button.connect_clicked(move |_| {
++                let toast = match copy_image(&image_path) {
++                    Ok(()) => adw::Toast::new("图片已复制到剪贴板"),
++                    Err(err) => adw::Toast::new(&format!("复制图片失败: {err}")),
++                };
++                overlay.add_toast(toast);
++            });
++            pane.append(&copy_image_button);
+         }
+         LeftPane::SourceText(text) => {
+             let source_view = gtk::TextView::builder()
+@@ -561,6 +600,15 @@ where
+         .vexpand(true)
+         .build();
+     stack.add_named(&scroller, Some("result"));
++
++    // 待翻译页：截图为主时默认不自动翻译，等用户点「翻译」按钮
++    let idle = adw::StatusPage::builder()
++        .icon_name("preferences-desktop-locale-symbolic")
++        .title("已截图")
++        .description("图片已复制到剪贴板。点击「翻译」按钮识别并翻译文字。")
++        .vexpand(true)
++        .build();
++    stack.add_named(&idle, Some("idle"));
+     stack.set_visible_child_name("loading");
+     pane.append(&stack);
+ 
+@@ -655,19 +703,50 @@ pub fn apply_result_window_css() {
+     let provider = gtk::CssProvider::new();
+     provider.load_from_data(
+         "
++        window.ncaptura-tool-window {
++            background-color: @window_bg_color;
++            border-radius: 20px;
++        }
++
++        /* 左侧截图卡片：柔和底 + 圆角，让原图与译文分区更清晰 */
+         .ncaptura-preview-pane {
+-            background-color: alpha(@window_fg_color, 0.045);
++            background-color: alpha(@window_fg_color, 0.055);
++            border-radius: 14px;
++            margin: 10px;
+         }
+ 
+-        button.ncaptura-swap-button {
+-            font-size: 16px;
+-            min-width: 32px;
+-            padding: 0 8px;
++        /* 结果区文字更舒展 */
++        textview {
++            font-size: 15px;
+         }
+ 
+-        window.ncaptura-tool-window {
+-            background-color: @window_bg_color;
+-            border-radius: 18px;
++        /* 主操作按钮（复制）更饱满 */
++        button.suggested-action {
++            font-weight: 700;
++        }
++
++        /* 所有胶囊按钮的间距与悬浮反馈 */
++        button.pill {
++            min-height: 34px;
++            transition: background-color 120ms ease, transform 120ms ease;
++        }
++        button.pill:hover {
++            transform: translateY(-1px);
++        }
++        button.pill:active {
++            transform: translateY(0);
++        }
++
++        /* 语言下拉框 */
++        dropdown {
++            min-width: 96px;
++        }
++
++        button.ncaptura-swap-button {
++            font-size: 17px;
++            min-width: 34px;
++            padding: 0 8px;
++            border-radius: 999px;
+         }
+         ",
+     );

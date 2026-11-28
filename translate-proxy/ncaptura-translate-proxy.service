@@ -1,0 +1,12 @@
+[Unit]
+Description=Local offline translation proxy for ncaptura (ctranslate2)
+After=network-online.target
+
+[Service]
+ExecStart=/home/baimo/.local/share/ncaptura/offline-venv/bin/python /home/baimo/.local/bin/ncaptura-translate-proxy.py
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
